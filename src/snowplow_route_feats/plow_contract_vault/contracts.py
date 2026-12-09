@@ -21,6 +21,13 @@ class StaleContractVersionError(RuntimeError):
         )
 
 
+LIFECYCLE_ACTIVE = "ACTIVE"
+LIFECYCLE_SUPERSEDED = "SUPERSEDED"
+LIFECYCLE_WITHDRAWN = "WITHDRAWN"
+
+WITHDRAWN_VERSION_REASON = "CONTRACT_VERSION_WITHDRAWN"
+
+
 @dataclass(frozen=True)
 class ContractDagReport:
     acyclic: bool
@@ -48,6 +55,7 @@ class FeatureContractVersion:
     author: str
     note: str
     created_at: str
+    lifecycle_status: str = LIFECYCLE_ACTIVE
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +70,7 @@ class FeatureContractVersion:
             "operator_dag": {k: list(v) for k, v in self.operator_dag.items()},
             "config_hash": self.config_hash,
             "is_active": self.is_active,
+            "lifecycle_status": self.lifecycle_status,
             "author": self.author,
             "note": self.note,
             "created_at": self.created_at,
@@ -87,6 +96,8 @@ class ContractMutationReceipt:
     active_contract: FeatureContractVersion
     topo_order: tuple[str, ...]
     invalidated_targets: tuple[str, ...] = field(default_factory=tuple)
+    withdrawn_version: int | None = None
+    withdrawn_config_hash: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -95,4 +106,6 @@ class ContractMutationReceipt:
             "active_contract": self.active_contract.to_dict(),
             "topo_order": list(self.topo_order),
             "invalidated_targets": list(self.invalidated_targets),
+            "withdrawn_version": self.withdrawn_version,
+            "withdrawn_config_hash": self.withdrawn_config_hash,
         }

@@ -7,6 +7,32 @@
   "temperature_scale": 1.35,
   "ood_energy_threshold": 6.5,
   "psi_alert_threshold": 0.25,
+  "length_bucket_packing": {
+    "enabled": true,
+    "strategy": "length_bucketed",
+    "benchmark_threshold": 0.8,
+    "benchmark_routes": 600,
+    "benchmark_short_len": 2,
+    "benchmark_long_len": 256,
+    "benchmark_short_fraction": 0.85,
+    "benchmark_repeats": 11
+  },
+  "co_batch_policy": {
+    "enabled": true,
+    "max_routes_per_batch": 64,
+    "max_segments_per_batch": 4096,
+    "max_length_ratio": 8.0,
+    "allow_cross_corridor": true,
+    "same_region_required": false,
+    "compatible_region_groups": [
+      ["NORTH_MOUNTAIN", "NORTHWEST_PASS"],
+      ["NORTHEAST_RIDGE"]
+    ],
+    "allowed_corridor_pairs": [
+      ["G6-JINGZANG", "G30-LIANHUO"]
+    ],
+    "forbidden_corridor_pairs": []
+  },
   "bin_edges": {
     "v1": {
       "salt_rate_gm2": [0.0, 12.0, 22.0, 35.0, 60.0],

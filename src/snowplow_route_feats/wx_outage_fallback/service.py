@@ -35,6 +35,38 @@ def _to_utc_epoch(value: str | float | int) -> float:
     return dt.timestamp()
 
 
+def station_set_fingerprint(stations: Iterable[StationSnapshot | dict[str, Any]]) -> str:
+    """Canonical content fingerprint of a station set.
+
+    The fingerprint is independent of list order and of JSON mapping key order,
+    so cache entries can never leak across differently composed station batches
+    (e.g. permuted station order, partial station feeds, or concurrent feeds).
+    """
+    snapshots = [
+        s if isinstance(s, StationSnapshot) else StationSnapshot.from_mapping(s)
+        for s in stations
+    ]
+    canonical = [
+        {
+            "station_id": s.station_id,
+            "corridor_id": s.corridor_id,
+            "stake_km": round(float(s.stake_km), 6),
+            "elevation_m": round(float(s.elevation_m), 6),
+            "obs_ts": str(s.obs_ts),
+            "status": s.status,
+            "air_temp_c": None if s.air_temp_c is None else round(float(s.air_temp_c), 6),
+            "road_temp_c": None if s.road_temp_c is None else round(float(s.road_temp_c), 6),
+            "humidity_pct": None if s.humidity_pct is None else round(float(s.humidity_pct), 6),
+            "wind_mps": None if s.wind_mps is None else round(float(s.wind_mps), 6),
+            "precip_mm_h": None if s.precip_mm_h is None else round(float(s.precip_mm_h), 6),
+        }
+        for s in snapshots
+    ]
+    canonical.sort(key=lambda item: (item["corridor_id"], item["station_id"], item["obs_ts"]))
+    payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 def temperature_scaled_sigmoid(logit: float, temperature: float = 1.35) -> float:
     temp = max(float(temperature), 1e-4)
     scaled = max(-60.0, min(60.0, float(logit) / temp))
@@ -233,15 +265,30 @@ class WxOutageFallbackService:
         query: WeatherSegmentQuery,
         stations: Iterable[StationSnapshot],
         infer_ts: str | float | int,
+        _station_fp: str | None = None,
     ) -> ResolvedWeatherReading:
         infer_epoch = _to_utc_epoch(infer_ts)
-        cache_key = (self._contract_hash, query.segment_id, infer_epoch)
+        station_list = [
+            s if isinstance(s, StationSnapshot) else StationSnapshot.from_mapping(s)
+            for s in stations
+        ]
+        station_fp = _station_fp if _station_fp is not None else station_set_fingerprint(station_list)
+        # Key MUST include corridor_id (segment ids may collide across provincial
+        # corridors such as G6/G11 both using "K102+000") and the station-set
+        # fingerprint (different feeds/order must not share cached readings).
+        cache_key = (
+            self._contract_hash,
+            query.corridor_id,
+            query.segment_id,
+            infer_epoch,
+            station_fp,
+        )
         cached = self._station_cache.get(cache_key)
         if cached is not None:
             return cached
 
         baseline = self.get_baseline(query.corridor_id, query.season_band)
-        station_list = list(stations)
+
         ood_rejected: list[str] = []
         reason_codes: list[str] = []
 
@@ -354,6 +401,7 @@ class WxOutageFallbackService:
             s if isinstance(s, StationSnapshot) else StationSnapshot.from_mapping(s)
             for s in stations
         ]
+        station_fp = station_set_fingerprint(station_objs)
         readings: list[ResolvedWeatherReading] = []
         tier_counts = {
             TIER_LIVE_STATION: 0,
@@ -370,7 +418,7 @@ class WxOutageFallbackService:
                 season_band=str(raw_q.get("season_band", "deep_winter")),
                 primary_station_id=str(raw_q.get("primary_station_id", "")),
             )
-            res = self.resolve_segment(q, station_objs, infer_ts)
+            res = self.resolve_segment(q, station_objs, infer_ts, _station_fp=station_fp)
             readings.append(res)
             tier_counts[res.source_tier] = tier_counts.get(res.source_tier, 0) + 1
             ood_count += len(res.ood_rejected_stations)

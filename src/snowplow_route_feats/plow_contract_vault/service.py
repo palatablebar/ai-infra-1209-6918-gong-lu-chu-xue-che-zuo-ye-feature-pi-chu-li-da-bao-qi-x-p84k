@@ -8,6 +8,9 @@ import sqlite3
 from typing import Any, Callable
 
 from .contracts import (
+    LIFECYCLE_ACTIVE,
+    LIFECYCLE_SUPERSEDED,
+    LIFECYCLE_WITHDRAWN,
     ContractCycleError,
     ContractDagReport,
     ContractMutationReceipt,
@@ -123,6 +126,7 @@ class PlowContractVaultService:
                     operator_dag_json TEXT NOT NULL,
                     config_hash TEXT NOT NULL,
                     is_active INTEGER NOT NULL,
+                    lifecycle_status TEXT NOT NULL DEFAULT 'ACTIVE',
                     author TEXT NOT NULL,
                     note TEXT NOT NULL,
                     created_at TEXT NOT NULL
@@ -140,6 +144,30 @@ class PlowContractVaultService:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS contract_withdrawal_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    withdrawn_version INTEGER NOT NULL,
+                    withdrawn_config_hash TEXT NOT NULL,
+                    target_version INTEGER NOT NULL,
+                    replacement_version INTEGER NOT NULL,
+                    expected_version INTEGER NOT NULL,
+                    author TEXT NOT NULL,
+                    note TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            existing_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(plow_contract_versions)").fetchall()
+            }
+            if "lifecycle_status" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE plow_contract_versions "
+                    "ADD COLUMN lifecycle_status TEXT NOT NULL DEFAULT 'ACTIVE'"
+                )
 
     def register_invalidation_listener(
         self,
@@ -153,6 +181,7 @@ class PlowContractVaultService:
     def _row_to_contract(row: sqlite3.Row) -> FeatureContractVersion:
         raw_bins = json.loads(row["bin_edges_json"])
         raw_dag = json.loads(row["operator_dag_json"])
+        lifecycle = str(row["lifecycle_status"]) if "lifecycle_status" in row.keys() else LIFECYCLE_ACTIVE
         return FeatureContractVersion(
             version=int(row["version"]),
             schema_generation=str(row["schema_generation"]),
@@ -165,7 +194,36 @@ class PlowContractVaultService:
             author=str(row["author"]),
             note=str(row["note"]),
             created_at=str(row["created_at"]),
+            lifecycle_status=lifecycle,
         )
+
+    def get_contract(self, version: int) -> FeatureContractVersion | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM plow_contract_versions WHERE version = ?",
+                (int(version),),
+            ).fetchone()
+        return None if row is None else self._row_to_contract(row)
+
+    def list_withdrawn_versions(self) -> tuple[int, ...]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT version FROM plow_contract_versions "
+                "WHERE lifecycle_status = ? ORDER BY version ASC",
+                (LIFECYCLE_WITHDRAWN,),
+            ).fetchall()
+        return tuple(int(r["version"]) for r in rows)
+
+    def is_version_withdrawn(self, version: int) -> bool:
+        contract = self.get_contract(version)
+        return contract is not None and contract.lifecycle_status == LIFECYCLE_WITHDRAWN
+
+    def list_withdrawal_records(self) -> tuple[dict[str, Any], ...]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM contract_withdrawal_log ORDER BY id ASC"
+            ).fetchall()
+        return tuple(dict(r) for r in rows)
 
     def seed_initial_contract(self, request: ContractPublishRequest) -> FeatureContractVersion:
         existing = self.get_active_contract()
@@ -279,14 +337,18 @@ class PlowContractVaultService:
                     raise StaleContractVersionError(request.expected_version, actual_active)
                 max_row = conn.execute("SELECT COALESCE(MAX(version), 0) AS mv FROM plow_contract_versions").fetchone()
                 next_ver = int(max_row["mv"]) + 1
-                conn.execute("UPDATE plow_contract_versions SET is_active = 0 WHERE is_active = 1")
+                conn.execute(
+                    "UPDATE plow_contract_versions SET is_active = 0, lifecycle_status = ? "
+                    "WHERE is_active = 1",
+                    (LIFECYCLE_SUPERSEDED,),
+                )
                 conn.execute(
                     """
                     INSERT INTO plow_contract_versions (
                         version, schema_generation, ood_energy_threshold, temperature_scale,
                         bin_edges_json, operator_dag_json, config_hash, is_active,
-                        author, note, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                        lifecycle_status, author, note, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
                     """,
                     (
                         next_ver,
@@ -296,6 +358,7 @@ class PlowContractVaultService:
                         json.dumps({g: {k: list(v) for k, v in f.items()} for g, f in bins.items()}),
                         json.dumps({k: list(v) for k, v in dag.items()}),
                         cfg_hash,
+                        LIFECYCLE_ACTIVE,
                         request.author,
                         request.note,
                         now,
@@ -325,11 +388,13 @@ class PlowContractVaultService:
         author: str = "station_ops",
         note: str = "",
     ) -> ContractMutationReceipt:
+        withdrawn_version = 0
+        withdrawn_config_hash = ""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 active_row = conn.execute(
-                    "SELECT version FROM plow_contract_versions WHERE is_active = 1 LIMIT 1"
+                    "SELECT version, config_hash FROM plow_contract_versions WHERE is_active = 1 LIMIT 1"
                 ).fetchone()
                 actual_active = 0 if active_row is None else int(active_row["version"])
                 if expected_version != actual_active:
@@ -347,14 +412,41 @@ class PlowContractVaultService:
                 max_row = conn.execute("SELECT COALESCE(MAX(version), 0) AS mv FROM plow_contract_versions").fetchone()
                 next_ver = int(max_row["mv"]) + 1
                 now = datetime.now(timezone.utc).isoformat()
-                conn.execute("UPDATE plow_contract_versions SET is_active = 0 WHERE is_active = 1")
+
+                # The version currently live is the one being retracted: mark it
+                # WITHDRAWN so new feature frames / ledger stamps can never use it.
+                withdrawn_version = actual_active
+                withdrawn_config_hash = str(active_row["config_hash"]) if active_row is not None else ""
+                conn.execute(
+                    "UPDATE plow_contract_versions SET is_active = 0, lifecycle_status = ? "
+                    "WHERE version = ?",
+                    (LIFECYCLE_WITHDRAWN, actual_active),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO contract_withdrawal_log (
+                        withdrawn_version, withdrawn_config_hash, target_version,
+                        replacement_version, expected_version, author, note, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        withdrawn_version,
+                        withdrawn_config_hash,
+                        int(target_version),
+                        next_ver,
+                        int(expected_version),
+                        author,
+                        note or f"rollback to v{target_version}",
+                        now,
+                    ),
+                )
                 conn.execute(
                     """
                     INSERT INTO plow_contract_versions (
                         version, schema_generation, ood_energy_threshold, temperature_scale,
                         bin_edges_json, operator_dag_json, config_hash, is_active,
-                        author, note, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                        lifecycle_status, author, note, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
                     """,
                     (
                         next_ver,
@@ -364,6 +456,7 @@ class PlowContractVaultService:
                         target_row["bin_edges_json"],
                         target_row["operator_dag_json"],
                         target_contract.config_hash,
+                        LIFECYCLE_ACTIVE,
                         author,
                         note or f"rollback to v{target_version}",
                         now,
@@ -384,4 +477,6 @@ class PlowContractVaultService:
             active_contract=active,
             topo_order=dag_report.topo_order,
             invalidated_targets=invalidated,
+            withdrawn_version=withdrawn_version,
+            withdrawn_config_hash=withdrawn_config_hash,
         )

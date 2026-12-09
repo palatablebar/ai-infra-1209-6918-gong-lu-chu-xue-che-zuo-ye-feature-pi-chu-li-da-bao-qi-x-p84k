@@ -69,3 +69,52 @@ class PackedBatchOutput:
             "mask_matrix": [list(row) for row in self.mask_matrix],
             "route_results": [r.to_dict() for r in self.route_results],
         }
+
+
+@dataclass(frozen=True)
+class LengthBucketInfo:
+    bucket_id: int
+    group_index: int
+    seq_len: int
+    route_indices: tuple[int, ...]
+    dispatch_ids: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bucket_id": self.bucket_id,
+            "group_index": self.group_index,
+            "seq_len": self.seq_len,
+            "route_indices": list(self.route_indices),
+            "dispatch_ids": list(self.dispatch_ids),
+        }
+
+
+@dataclass(frozen=True)
+class BucketedPackOutput:
+    """Length-homogeneous bucketed packing result.
+
+    ``route_results`` are returned in the original input order and are
+    numerically identical to :meth:`PlowBatchPackerService.pack_and_reduce`
+    (per-row masked softmax/pooling is independent across routes).
+    """
+
+    batch_size: int
+    max_seq_len: int
+    feature_dim: int
+    strategy: str
+    mask_matrix: tuple[tuple[int, ...], ...]
+    route_results: tuple[PackedRouteResult, ...]
+    buckets: tuple[LengthBucketInfo, ...]
+    group_assignments: tuple[int, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "batch_size": self.batch_size,
+            "max_seq_len": self.max_seq_len,
+            "feature_dim": self.feature_dim,
+            "strategy": self.strategy,
+            "mask_matrix": [list(row) for row in self.mask_matrix],
+            "route_results": [r.to_dict() for r in self.route_results],
+            "buckets": [b.to_dict() for b in self.buckets],
+            "group_assignments": list(self.group_assignments),
+        }

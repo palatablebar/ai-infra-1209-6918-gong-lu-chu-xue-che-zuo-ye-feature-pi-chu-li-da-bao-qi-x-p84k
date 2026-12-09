@@ -4,8 +4,13 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import threading
 from typing import Any
 
+from .batch_release_policy import (
+    BatchReleasePolicyService,
+    RouteReleaseDescriptor,
+)
 from .corridor_welford_stat import CorridorWelfordStatService
 from .plow_batch_packer import PlowBatchPackerService, RoutePackInput
 from .plow_contract_vault import (
@@ -83,6 +88,20 @@ class SnowplowFeaturePipeline:
         )
         self.feat_audit = WinterFeatAuditService(self._settings.db_path)
 
+        self._corridor_regions = {
+            str(cid): str(cdata.get("region_code", ""))
+            for cid, cdata in (self._baselines.get("corridors", {}) or {}).items()
+            if isinstance(cdata, dict)
+        }
+        self.batch_release_policy = BatchReleasePolicyService(
+            policy=self._policy.get("co_batch_policy", {}),
+            corridor_regions=self._corridor_regions,
+        )
+        # Serialises feature-frame emission against contract publish/rollback so
+        # a frame (and its ledger stamps) can never be produced under a version
+        # that a concurrent rollback has just withdrawn.
+        self._contract_lock = threading.RLock()
+
         self.contract_vault.register_invalidation_listener(
             "salt_schema_bridge",
             lambda c: self.salt_bridge.invalidate_cache(
@@ -149,9 +168,27 @@ class SnowplowFeaturePipeline:
         infer_ts: str | float | int,
         pad_value: float = 0.0,
     ) -> dict[str, Any]:
+        # Hold the contract lock for the whole frame build so concurrent
+        # publish/rollback cannot swap the active contract mid-emission.
+        with self._contract_lock:
+            return self._build_feature_frames_inner(
+                route_batches=route_batches,
+                stations=stations,
+                infer_ts=infer_ts,
+                pad_value=pad_value,
+            )
+
+    def _build_feature_frames_inner(
+        self,
+        route_batches: list[dict[str, Any]],
+        stations: list[dict[str, Any]],
+        infer_ts: str | float | int,
+        pad_value: float = 0.0,
+    ) -> dict[str, Any]:
         active = self.get_active_contract()
         station_objs = [StationSnapshot.from_mapping(s) for s in stations]
         route_pack_inputs: list[RoutePackInput] = []
+        route_descriptors: list[RouteReleaseDescriptor] = []
         route_details: list[dict[str, Any]] = []
 
         for batch in route_batches:
@@ -221,11 +258,22 @@ class SnowplowFeaturePipeline:
                 priority_logit = b_feat.ice_film_mm * 0.45 + max(0.0, -wx.road_temp_c) * 0.08
                 seg_priorities.append(priority_logit)
 
+            source_index = len(route_pack_inputs)
             route_pack_inputs.append(
                 RoutePackInput(
                     dispatch_id=dispatch_id,
                     segment_vectors=tuple(seg_vectors),
                     segment_priorities=tuple(seg_priorities),
+                )
+            )
+            route_descriptors.append(
+                RouteReleaseDescriptor(
+                    dispatch_id=dispatch_id,
+                    corridor_id=corridor_id,
+                    region_code=self._corridor_regions.get(corridor_id, ""),
+                    segment_count=len(seg_vectors),
+                    priority=max(seg_priorities) if seg_priorities else 0.0,
+                    source_index=source_index,
                 )
             )
             tiers = [r.source_tier for r in wx_res.readings]
@@ -261,35 +309,122 @@ class SnowplowFeaturePipeline:
                 }
             )
 
-        packed = self.batch_packer.pack_and_reduce(
+        release_plan = self.batch_release_policy.plan_batches(route_descriptors)
+        bucketed = self.batch_packer.pack_length_buckets(
             route_pack_inputs,
             pad_value=pad_value,
             temperature=active.temperature_scale,
+            groups=release_plan.index_groups(),
         )
+
+        # Every system co-release decision is written to the hash-chained
+        # ledger so operators can query which routes were allowed to share a
+        # batch and under which policy rule.
+        self._record_release_decisions(release_plan, active)
+
+        packed_doc = bucketed.to_dict()
+        packed_doc["release_plan"] = release_plan.to_dict()
         return {
             "contract_version": active.version,
             "contract_hash": active.config_hash,
             "schema_generation": active.schema_generation,
-            "packed_batch": packed.to_dict(),
+            "packing_strategy": bucketed.strategy,
+            "packed_batch": packed_doc,
+            "batch_release_plan": release_plan.to_dict(),
             "routes": route_details,
         }
 
+    def _record_release_decisions(
+        self,
+        release_plan: Any,
+        active: FeatureContractVersion,
+    ) -> None:
+        for batch in release_plan.batches:
+            self.feat_audit.record_event(
+                event_type="BATCH_CO_RELEASE_DECIDED",
+                dispatch_id=f"BATCH-{batch.batch_id}",
+                corridor_id=batch.corridor_ids[0] if len(batch.corridor_ids) == 1 else "MIXED",
+                contract_version=active.version,
+                contract_hash=active.config_hash,
+                wx_tier="NONE",
+                reason_codes=(batch.governing_rule,),
+                payload={
+                    "batch_index": batch.batch_index,
+                    "batch_id": batch.batch_id,
+                    "allowed": True,
+                    "governing_rule": batch.governing_rule,
+                    "reason_code": batch.reason_code,
+                    "cross_corridor": batch.cross_corridor,
+                    "dispatch_ids": list(batch.dispatch_ids),
+                    "corridor_ids": list(batch.corridor_ids),
+                    "region_codes": list(batch.region_codes),
+                    "source_indices": list(batch.source_indices),
+                    "segment_counts": list(batch.segment_counts),
+                    "min_segment_len": batch.min_segment_len,
+                    "max_segment_len": batch.max_segment_len,
+                    "total_segments": batch.total_segments,
+                    "policy_hash": release_plan.policy_hash,
+                    "denied_pair_count": len(release_plan.denied_pairs),
+                },
+            )
+
+    def plan_release_batches(
+        self,
+        route_batches: list[dict[str, Any]],
+        record_decisions: bool = False,
+    ) -> dict[str, Any]:
+        """System co-release planning for raw route batch descriptors."""
+        with self._contract_lock:
+            descriptors = [
+                RouteReleaseDescriptor.from_mapping(
+                    {
+                        "dispatch_id": str(batch.get("dispatch_id", "DISP-UNKNOWN")),
+                        "corridor_id": str(batch.get("corridor_id", "G6-JINGZANG")),
+                        "region_code": self._corridor_regions.get(
+                            str(batch.get("corridor_id", "")), ""
+                        ),
+                        "segment_count": len(batch.get("records", []) or []),
+                    },
+                    source_index=idx,
+                )
+                for idx, batch in enumerate(route_batches)
+            ]
+            plan = self.batch_release_policy.plan_batches(descriptors)
+            if record_decisions:
+                active = self.get_active_contract()
+                self._record_release_decisions(plan, active)
+            return plan.to_dict()
+
+    def list_batch_release_decisions(self, dispatch_id: str | None = None) -> list[dict[str, Any]]:
+        entries = self.feat_audit.find_batch_release_decisions(dispatch_id=dispatch_id, limit=500)
+        return [e.to_dict() for e in entries]
+
+    def list_contract_trace(self) -> dict[str, Any]:
+        return {
+            "active_contract": self.get_active_contract().to_dict(),
+            "versions": [c.to_dict() for c in self.contract_vault.list_versions()],
+            "withdrawn_versions": list(self.contract_vault.list_withdrawn_versions()),
+            "withdrawal_log": list(self.contract_vault.list_withdrawal_records()),
+            "audit_contract_events": [e.to_dict() for e in self.feat_audit.find_contract_events(limit=200)],
+        }
+
     def publish_contract(self, request: ContractPublishRequest) -> ContractMutationReceipt:
-        receipt = self.contract_vault.publish_contract(request)
-        self.feat_audit.record_event(
-            event_type="CONTRACT_PUBLISHED",
-            dispatch_id=f"CONTRACT-V{receipt.active_contract.version}",
-            corridor_id="ALL",
-            contract_version=receipt.active_contract.version,
-            contract_hash=receipt.active_contract.config_hash,
-            wx_tier="NONE",
-            reason_codes=("CONFIG_HASH_BROADCAST",),
-            payload={
-                "previous_version": receipt.previous_version,
-                "invalidated_targets": list(receipt.invalidated_targets),
-            },
-        )
-        return receipt
+        with self._contract_lock:
+            receipt = self.contract_vault.publish_contract(request)
+            self.feat_audit.record_event(
+                event_type="CONTRACT_PUBLISHED",
+                dispatch_id=f"CONTRACT-V{receipt.active_contract.version}",
+                corridor_id="ALL",
+                contract_version=receipt.active_contract.version,
+                contract_hash=receipt.active_contract.config_hash,
+                wx_tier="NONE",
+                reason_codes=("CONFIG_HASH_BROADCAST",),
+                payload={
+                    "previous_version": receipt.previous_version,
+                    "invalidated_targets": list(receipt.invalidated_targets),
+                },
+            )
+            return receipt
 
     def rollback_contract(
         self,
@@ -298,26 +433,49 @@ class SnowplowFeaturePipeline:
         author: str = "station_ops",
         note: str = "",
     ) -> ContractMutationReceipt:
-        receipt = self.contract_vault.rollback_contract(
-            target_version=target_version,
-            expected_version=expected_version,
-            author=author,
-            note=note,
-        )
-        self.feat_audit.record_event(
-            event_type="CONTRACT_ROLLED_BACK",
-            dispatch_id=f"CONTRACT-V{receipt.active_contract.version}",
-            corridor_id="ALL",
-            contract_version=receipt.active_contract.version,
-            contract_hash=receipt.active_contract.config_hash,
-            wx_tier="NONE",
-            reason_codes=("CONFIG_HASH_BROADCAST",),
-            payload={
-                "target_version": target_version,
-                "invalidated_targets": list(receipt.invalidated_targets),
-            },
-        )
-        return receipt
+        with self._contract_lock:
+            receipt = self.contract_vault.rollback_contract(
+                target_version=target_version,
+                expected_version=expected_version,
+                author=author,
+                note=note,
+            )
+            # The withdrawal notice is stamped with the NEW active contract so
+            # no post-rollback ledger row carries the retracted version as its
+            # own contract stamp; the withdrawn id is preserved in the payload.
+            self.feat_audit.record_event(
+                event_type="CONTRACT_VERSION_WITHDRAWN",
+                dispatch_id=f"CONTRACT-V{receipt.active_contract.version}",
+                corridor_id="ALL",
+                contract_version=receipt.active_contract.version,
+                contract_hash=receipt.active_contract.config_hash,
+                wx_tier="NONE",
+                reason_codes=("CONTRACT_VERSION_WITHDRAWN",),
+                payload={
+                    "withdrawn_version": receipt.withdrawn_version,
+                    "withdrawn_config_hash": receipt.withdrawn_config_hash,
+                    "target_version": target_version,
+                    "replacement_version": receipt.active_contract.version,
+                    "expected_version": expected_version,
+                    "author": author,
+                    "note": note,
+                },
+            )
+            self.feat_audit.record_event(
+                event_type="CONTRACT_ROLLED_BACK",
+                dispatch_id=f"CONTRACT-V{receipt.active_contract.version}",
+                corridor_id="ALL",
+                contract_version=receipt.active_contract.version,
+                contract_hash=receipt.active_contract.config_hash,
+                wx_tier="NONE",
+                reason_codes=("CONFIG_HASH_BROADCAST",),
+                payload={
+                    "target_version": target_version,
+                    "withdrawn_version": receipt.withdrawn_version,
+                    "invalidated_targets": list(receipt.invalidated_targets),
+                },
+            )
+            return receipt
 
     def run_demo(self) -> dict[str, Any]:
         root = _default_repo_root()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from typing import Any
 
 
@@ -23,6 +24,10 @@ class WinterAuditEntry:
     created_at: str
 
     def to_dict(self) -> dict[str, Any]:
+        try:
+            parsed_payload: Any = json.loads(self.payload_json) if self.payload_json else {}
+        except (ValueError, TypeError):
+            parsed_payload = None
         return {
             "seq_id": self.seq_id,
             "event_type": self.event_type,
@@ -32,6 +37,8 @@ class WinterAuditEntry:
             "contract_hash": self.contract_hash,
             "wx_tier": self.wx_tier,
             "reason_codes": list(self.reason_codes),
+            "payload_json": self.payload_json,
+            "payload": parsed_payload,
             "prev_hash": self.prev_hash,
             "entry_hash": self.entry_hash,
             "created_at": self.created_at,

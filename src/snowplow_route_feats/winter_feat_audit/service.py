@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
-from typing import Any
+from typing import Any, Sequence
 
 from .contracts import (
     GENESIS_LEDGER_HASH,
@@ -196,13 +196,98 @@ class WinterFeatAuditService:
             created_at=created_at,
         )
 
-    def list_entries(self, limit: int = 100) -> tuple[WinterAuditEntry, ...]:
+    def list_entries(
+        self,
+        limit: int = 100,
+        event_type: str | None = None,
+        contract_version: int | None = None,
+        dispatch_id: str | None = None,
+        since_seq_id: int | None = None,
+        event_types: Sequence[str] | None = None,
+    ) -> tuple[WinterAuditEntry, ...]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if event_type is not None:
+            clauses.append("event_type = ?")
+            params.append(str(event_type))
+        if event_types:
+            wanted = tuple(str(t) for t in event_types)
+            clauses.append(f"event_type IN ({', '.join('?' for _ in wanted)})")
+            params.extend(wanted)
+        if contract_version is not None:
+            clauses.append("contract_version = ?")
+            params.append(int(contract_version))
+        if dispatch_id is not None:
+            clauses.append("dispatch_id = ?")
+            params.append(str(dispatch_id))
+        if since_seq_id is not None:
+            clauses.append("seq_id > ?")
+            params.append(int(since_seq_id))
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM winter_audit_ledger ORDER BY seq_id DESC LIMIT ?",
-                (max(1, int(limit)),),
+                f"SELECT * FROM winter_audit_ledger{where} ORDER BY seq_id DESC LIMIT ?",
+                (*params, max(1, int(limit))),
             ).fetchall()
         return tuple(self._row_to_entry(r) for r in reversed(rows))
+
+    def find_batch_release_decisions(
+        self,
+        dispatch_id: str | None = None,
+        limit: int = 200,
+    ) -> tuple[WinterAuditEntry, ...]:
+        """Return ledger entries recording system batch co-release decisions.
+
+        Decisions are written with event_type ``BATCH_CO_RELEASE_DECIDED`` and
+        the full planned membership/rule in ``payload_json``, so operators can
+        audit which routes were allowed to share a release batch.
+        """
+        return self.list_entries(
+            limit=limit,
+            event_type="BATCH_CO_RELEASE_DECIDED",
+            dispatch_id=dispatch_id,
+        )
+
+    def find_contract_events(
+        self,
+        limit: int = 200,
+    ) -> tuple[WinterAuditEntry, ...]:
+        return self.list_entries(
+            limit=limit,
+            event_types=(
+                "CONTRACT_PUBLISHED",
+                "CONTRACT_ROLLED_BACK",
+                "CONTRACT_VERSION_WITHDRAWN",
+            ),
+        )
+
+    def latest_entry_seq(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq_id), 0) AS max_seq FROM winter_audit_ledger"
+            ).fetchone()
+        return int(row["max_seq"]) if row is not None else 0
+
+    def entries_referencing_contract(
+        self,
+        contract_version: int,
+        contract_hash: str | None = None,
+        since_seq_id: int | None = None,
+    ) -> tuple[WinterAuditEntry, ...]:
+        """Entries whose stamped contract version/hash match the given contract.
+
+        The hash check covers the top-level ``contract_hash`` column only; the
+        immutable hash chain keeps historical references inside payloads by
+        design (a withdrawal notice necessarily names the retracted version).
+        """
+        entries = self.list_entries(
+            limit=100000,
+            contract_version=int(contract_version),
+            since_seq_id=since_seq_id,
+        )
+        if contract_hash is None:
+            return entries
+        return tuple(e for e in entries if e.contract_hash == contract_hash)
 
     def verify_chain(self) -> AuditChainVerification:
         with self._connect() as conn:

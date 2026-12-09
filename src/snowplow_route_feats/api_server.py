@@ -4,7 +4,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .feat_pipeline import PipelineSettings, SnowplowFeaturePipeline
 from .plow_contract_vault import (
@@ -22,13 +22,19 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/corridor/welford", "description": "Compute single-pass Welford corridor statistics"},
     {"method": "POST", "path": "/api/weather/resolve", "description": "Resolve 3-tier weather fallback and OOD rejection"},
     {"method": "POST", "path": "/api/batch/pack", "description": "Pack variable-length route segments with batch invariance"},
+    {"method": "POST", "path": "/api/batch/plan", "description": "System co-release policy: decide which routes may share a batch"},
     {"method": "GET", "path": "/api/contracts/active", "description": "Inspect active feature contract version"},
+    {"method": "GET", "path": "/api/contracts/withdrawals", "description": "List withdrawn contract versions and withdrawal ledger trace"},
     {"method": "POST", "path": "/api/contracts/publish", "description": "Publish new contract version with DAG cycle check and WAL lock"},
     {"method": "POST", "path": "/api/contracts/rollback", "description": "Rollback active contract version and broadcast cache invalidation"},
     {"method": "GET", "path": "/api/audit/entries", "description": "Inspect hash-chained feature audit entries"},
+    {"method": "GET", "path": "/api/audit/events", "description": "Query audit ledger events by type/contract/dispatch"},
+    {"method": "GET", "path": "/api/audit/batch-decisions", "description": "Query system batch co-release decisions recorded in the ledger"},
     {"method": "POST", "path": "/api/audit/export", "description": "Atomically export audit ledger JSON via os.replace"},
     {"method": "POST", "path": "/api/probe/evaluate", "description": "Evaluate temporal leak counterfactuals, PSI drift, and outage coverage"},
     {"method": "POST", "path": "/api/features/frame", "description": "Build end-to-end point-in-time snowplow dispatch feature frames"},
+    {"method": "POST", "path": "/api/bench/pack", "description": "Run mixed long/short packing benchmark with 0.8 time/memory gate"},
+    {"method": "POST", "path": "/api/fuzz/invariance", "description": "Run ordering/empty-slot invariance fuzz and fault replay"},
 )
 
 
@@ -62,7 +68,14 @@ def make_request_handler(pipeline: SnowplowFeaturePipeline) -> type[BaseHTTPRequ
             return parsed
 
         def do_GET(self) -> None:  # noqa: N802
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
+            query = parse_qs(parsed.query)
+
+            def _q(name: str) -> str | None:
+                values = query.get(name)
+                return values[0] if values else None
+
             if path == "/healthz":
                 active = pipeline.get_active_contract()
                 self._send_json(
@@ -81,6 +94,36 @@ def make_request_handler(pipeline: SnowplowFeaturePipeline) -> type[BaseHTTPRequ
             if path == "/api/contracts/active":
                 active = pipeline.get_active_contract()
                 self._send_json(HTTPStatus.OK, {"contract": active.to_dict()})
+                return
+            if path == "/api/contracts/withdrawals":
+                self._send_json(HTTPStatus.OK, pipeline.list_contract_trace())
+                return
+            if path == "/api/audit/batch-decisions":
+                dispatch_id = _q("dispatch_id")
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "event_type": "BATCH_CO_RELEASE_DECIDED",
+                        "decisions": pipeline.list_batch_release_decisions(dispatch_id=dispatch_id),
+                    },
+                )
+                return
+            if path == "/api/audit/events":
+                contract_version_raw = _q("contract_version")
+                entries = pipeline.feat_audit.list_entries(
+                    limit=int(_q("limit") or 200),
+                    event_type=_q("event_type"),
+                    contract_version=int(contract_version_raw) if contract_version_raw else None,
+                    dispatch_id=_q("dispatch_id"),
+                )
+                chain = pipeline.feat_audit.verify_chain()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "chain_verification": chain.to_dict(),
+                        "entries": [e.to_dict() for e in entries],
+                    },
+                )
                 return
             if path == "/api/audit/entries":
                 entries = pipeline.feat_audit.list_entries(limit=100)
@@ -137,6 +180,37 @@ def make_request_handler(pipeline: SnowplowFeaturePipeline) -> type[BaseHTTPRequ
                         temperature=float(body.get("temperature", 1.0)),
                     )
                     self._send_json(HTTPStatus.OK, res.to_dict())
+                    return
+                if path == "/api/batch/plan":
+                    plan = pipeline.plan_release_batches(
+                        body.get("route_batches", body.get("routes", [])),
+                        record_decisions=bool(body.get("record_decisions", True)),
+                    )
+                    self._send_json(HTTPStatus.OK, plan)
+                    return
+                if path == "/api/bench/pack":
+                    from .plow_batch_packer.benchmark import run_mixed_length_benchmark
+
+                    report = run_mixed_length_benchmark(
+                        route_count=int(body.get("route_count", 500)),
+                        short_len=int(body.get("short_len", 1)),
+                        long_len=int(body.get("long_len", 128)),
+                        short_fraction=float(body.get("short_fraction", 0.8)),
+                        repeats=int(body.get("repeats", 9)),
+                        threshold=float(body.get("threshold", 0.8)),
+                        seed=int(body.get("seed", 20261209)),
+                    )
+                    self._send_json(HTTPStatus.OK, report.to_dict())
+                    return
+                if path == "/api/fuzz/invariance":
+                    from .invariance_replay import run_invariance_fuzz
+
+                    report = run_invariance_fuzz(
+                        cases=int(body.get("cases", 12)),
+                        seed=int(body.get("seed", 20261209)),
+                        include_sample_replay=bool(body.get("include_sample_replay", True)),
+                    )
+                    self._send_json(HTTPStatus.OK, report.to_dict())
                     return
                 if path == "/api/contracts/publish":
                     active = pipeline.get_active_contract()

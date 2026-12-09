@@ -13,6 +13,7 @@ from .contracts import (
 from .service import (
     WxOutageFallbackService,
     compute_ece_bins,
+    station_set_fingerprint,
     temperature_scaled_sigmoid,
 )
 
@@ -29,5 +30,6 @@ __all__ = [
     "WeatherSegmentQuery",
     "WxOutageFallbackService",
     "compute_ece_bins",
+    "station_set_fingerprint",
     "temperature_scaled_sigmoid",
 ]

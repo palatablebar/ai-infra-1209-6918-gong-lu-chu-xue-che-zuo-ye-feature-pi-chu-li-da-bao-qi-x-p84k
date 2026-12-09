@@ -37,4 +37,16 @@
 | `ALL_MASKED_ROUTE` | `plow_batch_packer` | 调度路线无有效路段，已返回安全零向量 |
 | `CONTRACT_DAG_CYCLE` | `plow_contract_vault` | 提交的算子依赖图存在环路或自引用 |
 | `STALE_CONTRACT_VERSION` | `plow_contract_vault` | 并发提交携带过期版本号，乐观锁已拒绝 |
+| `CONTRACT_VERSION_WITHDRAWN` | `plow_contract_vault` / `winter_feat_audit` | 回滚将被撤回版本标记 `WITHDRAWN` 并写入撤回日志与台账事件 |
+| `BATCH_CO_RELEASE_DECIDED` | `batch_release_policy` / `winter_feat_audit` | 系统按策略决定哪些路线可同批放行，决策（成员/规则/哈希）入哈希链台账 |
+| `LENGTH_RATIO_EXCEEDED` | `batch_release_policy` | 同批路线长短长度比超过 `co_batch_policy.max_length_ratio`，强制拆批 |
+| `FORBIDDEN_CORRIDOR_PAIR` | `batch_release_policy` | 配置禁止同批的走廊对，规划器不予合并 |
 | `EMPTY_EVAL_SLICE` | `plow_leak_probe` | 离线评估切片为空，跳过除零并输出空集结论 |
+
+## 3.1 暴雪混批治理不变式（本次增补）
+
+- **长度分桶等价性**：`PlowBatchPackerService.pack_length_buckets` 按轨迹长度精确分桶（可叠加放行分组），每条路线仅在自身有效掩码位置上做 Softmax/池化；其 `pooled_vector`、`l2_norm` 与全局填充的 `pack_and_reduce` 最大绝对误差为 `0.0`（契约门限 `< 1e-6`），`route_results` 恒按输入顺序返回。
+- **混批性能门限**：`plow_batch_packer.benchmark.run_mixed_length_benchmark` 以同一确定性长短混批负载对比原版 `pack_and_reduce` 与分桶路径，`time_ratio = bucket_ms / legacy_ms`、`memory_ratio = bucket_peak_kb / legacy_peak_kb`（`tracemalloc` 峰值）；发布门限为两者均 `<= 0.8` 且不变式误差 `< 1e-6`。CLI 为 `python -m snowplow_route_feats.cli bench [--strict]`。
+- **断流解析顺序无关**：气象解析缓存键包含 `contract_hash + corridor_id + segment_id + infer_epoch + 站点集内容指纹`；查询顺序、站点顺序、随机子批拆分与空槽补位均不改变断流路段读数，且与逐段（逐车）`resolve_segment` 参考计算一致（由 `invariance_replay.run_invariance_fuzz` / CLI `fuzz`、`fault-replay` 核验）。
+- **回滚撤回隔离**：回滚事务把当前活跃版本置为 `lifecycle_status=WITHDRAWN` 并追加 `contract_withdrawal_log`，同时插入单调递增的替换版本；管道以 `RLock` 串行帧构建与契约变更。回滚完成后产生的特征帧与台账行只盖替换版本号/哈希；撤回版本仅作为不可变历史载荷中的被撤回对象存在。并发回滚经 `BEGIN IMMEDIATE` + `expected_version` 校核保证恰有一个成功，其余抛 `STALE_CONTRACT_VERSION`（HTTP 409）。
+- **同批放行可审计**：`BatchReleasePolicyService` 依据 `configs/plow_feat_policy.json::co_batch_policy`（同走廊、区域组、显式走廊对、跨走廊开关、长度比、容量）做与输入顺序无关的确定性分组；每次帧构建及 `POST /api/batch/plan`（`record_decisions=true`）为每个放行批写 `BATCH_CO_RELEASE_DECIDED` 台账事件，可经 `GET /api/audit/batch-decisions`、`GET /api/audit/events`、`cli audit-query` 或审计导出查询。
